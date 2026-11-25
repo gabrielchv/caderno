@@ -29,9 +29,62 @@ export type IoClient = Socket<
 // Map key: an unbounded id lets a malicious URL bloat the in-memory room map.
 const MAX_ROOM_ID_LENGTH = 200
 
+// Presence names are rendered by every participant, so they are bounded too.
+const MAX_NAME_LENGTH = 80
+
 export function roster(room: Room): PresenceUser[] {
   // Stable join order so the avatar list does not jump around as people arrive.
   return [...room.users.values()].sort((a, b) => a.joinedAt - b.joinedAt)
+}
+
+/**
+ * Validate what a client sent as `user`.
+ *
+ * Socket payloads are untyped at runtime, and presence fields are forwarded to
+ * every other client's render tree: `Presence.tsx` calls `user.name.charAt(0)`. A
+ * join with `name: 42` therefore threw inside the render of every participant and
+ * unmounted the room for all of them — one client's malformed frame breaking
+ * everyone else's session.
+ */
+function readPresenceUser(raw: unknown): PresenceUser | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const candidate = raw as Record<string, unknown>
+
+  const clientId = candidate.clientId
+  const name = candidate.name
+  const color = candidate.color
+  if (typeof clientId !== 'string' || clientId.trim() === '') return null
+  if (clientId.length > MAX_ROOM_ID_LENGTH) return null
+  if (typeof name !== 'string' || name.trim() === '') return null
+  if (name.length > MAX_NAME_LENGTH) return null
+  // `color` is rendered as a style value, so it must be a string too.
+  if (typeof color !== 'string' || color.length > MAX_NAME_LENGTH) return null
+
+  return {
+    clientId,
+    name,
+    color,
+    cursor: null,
+    typing: false,
+    joinedAt: Date.now(),
+  }
+}
+
+/** Leave whatever room this socket was in, if any. */
+function leaveCurrentRoom(io: IoServer, socket: IoClient, store: RoomStore): void {
+  const { roomId, user } = socket.data
+  if (!roomId || !user) return
+
+  const room = store.get(roomId)
+  socket.data.roomId = undefined
+  socket.data.user = undefined
+  if (!room) return
+
+  store.leave(room, user.clientId)
+  metrics.rooms.set(store.size())
+  socket.leave(roomId)
+  io.to(roomId).emit('presence:update', roster(room))
+  logger.info({ roomId, clientId: user.clientId, name: user.name }, 'client left room')
 }
 
 /**
@@ -39,15 +92,26 @@ export function roster(room: Room): PresenceUser[] {
  * version — a cursor moving is not an edit. All state is in-memory per room.
  */
 export function registerPresence(io: IoServer, socket: IoClient, store: RoomStore): void {
-  socket.on('room:join', (rawRoomId, user) => {
+  socket.on('room:join', (rawRoomId, rawUser) => {
+    if (typeof rawRoomId !== 'string') return
     const roomId = rawRoomId.trim().slice(0, MAX_ROOM_ID_LENGTH)
-    const room = store.getOrCreate(roomId)
-    const self: PresenceUser = {
-      ...user,
-      cursor: null,
-      typing: false,
-      joinedAt: Date.now(),
+    if (roomId === '') return
+
+    const self = readPresenceUser(rawUser)
+    if (!self) {
+      logger.warn({ roomId }, 'room:join rejected: malformed presence identity')
+      return
     }
+
+    // Joining a second room without leaving the first used to strand the socket
+    // in the old one: the user stayed in that room's Map forever, and because a
+    // room is only dropped when its Map empties, the old room was retained for
+    // the life of the process. `disconnect` only knew about the last room, so a
+    // client could accumulate one ghost room per join, each holding arbitrary
+    // client strings.
+    leaveCurrentRoom(io, socket, store)
+
+    const room = store.getOrCreate(roomId)
     socket.data.roomId = roomId
     socket.data.user = self
     room.users.set(self.clientId, self)
@@ -67,6 +131,8 @@ export function registerPresence(io: IoServer, socket: IoClient, store: RoomStor
   socket.on('presence:cursor', (offset) => {
     const { roomId, user } = socket.data
     if (!roomId || !user) return
+    // The roster ships this value to `Room.tsx`, which treats it as a number.
+    if (typeof offset !== 'number' || !Number.isFinite(offset)) return
     const room = store.get(roomId)
     const self = room?.users.get(user.clientId)
     if (!room || !self) return
@@ -77,6 +143,7 @@ export function registerPresence(io: IoServer, socket: IoClient, store: RoomStor
   socket.on('presence:typing', (typing) => {
     const { roomId, user } = socket.data
     if (!roomId || !user) return
+    if (typeof typing !== 'boolean') return
     const room = store.get(roomId)
     const self = room?.users.get(user.clientId)
     if (!room || !self) return
@@ -85,19 +152,13 @@ export function registerPresence(io: IoServer, socket: IoClient, store: RoomStor
   })
 
   socket.on('disconnect', () => {
-    const { roomId, user } = socket.data
-    if (roomId && user) {
-      const room = store.get(roomId)
-      if (room) {
-        const span = tracer.startSpan('presence.leave', {
-          attributes: { 'room.id': roomId, 'client.id': user.clientId },
-        })
-        store.leave(room, user.clientId)
-        metrics.rooms.set(store.size())
-        io.to(roomId).emit('presence:update', roster(room))
-        logger.info({ roomId, clientId: user.clientId, name: user.name }, 'client left room')
-        span.end()
-      }
-    }
+    const { roomId } = socket.data
+    if (!roomId) return
+
+    const span = tracer.startSpan('presence.leave', {
+      attributes: { 'room.id': roomId },
+    })
+    leaveCurrentRoom(io, socket, store)
+    span.end()
   })
 }
