@@ -168,3 +168,86 @@ describe('document sync over the wire', () => {
     expect(res.text).toContain('caderno_socket_connections')
   })
 })
+
+describe('presence lifecycle', () => {
+  it('leaves the previous room when a socket joins another', async () => {
+    // `room:join` used to overwrite `socket.data.roomId` without leaving the old
+    // room, so the user stayed in the previous room's Map forever. A room is
+    // only dropped when its Map empties, so every join stranded a ghost user and
+    // the room behind it for the life of the process — reachable by any client,
+    // and `disconnect` only knew about the last room.
+    const client = await connect()
+    try {
+      await join(client, 'room-one', { clientId: 'wanderer', name: 'W', color: '#333' })
+      await join(client, 'room-two', { clientId: 'wanderer', name: 'W', color: '#333' })
+
+      // Only the room the socket is actually in should hold the user.
+      expect(srv.store.get('room-one')).toBeUndefined()
+      expect(srv.store.get('room-two')?.users.size).toBe(1)
+    } finally {
+      client.disconnect()
+    }
+  })
+
+  it('drops a room once its last member disconnects', async () => {
+    const client = await connect()
+    await join(client, 'transient-room', { clientId: 'solo', name: 'S', color: '#333' })
+    expect(srv.store.get('transient-room')?.users.size).toBe(1)
+
+    client.disconnect()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(srv.store.get('transient-room')).toBeUndefined()
+  })
+
+  it('ignores a join whose presence fields are not strings', async () => {
+    // Presence is forwarded to every participant's render tree, where the name is
+    // read with `charAt`. A non-string used to be stored and broadcast, breaking
+    // the room for everyone rather than just the sender.
+    const honest = await connect()
+    const malformed = await connect()
+    try {
+      await join(honest, 'strict-room', { clientId: 'ok', name: 'Ok', color: '#333' })
+
+      malformed.emit('room:join', 'strict-room', {
+        clientId: 'bad',
+        name: 42,
+        color: '#000',
+      } as never)
+
+      await new Promise((resolve) => setTimeout(resolve, 150))
+
+      // Only the well-formed member is present.
+      expect(srv.store.get('strict-room')?.users.size).toBe(1)
+      expect(srv.store.get('strict-room')?.users.has('bad')).toBe(false)
+    } finally {
+      honest.disconnect()
+      malformed.disconnect()
+    }
+  })
+
+  it('survives a malformed doc:patch without dropping the room', async () => {
+    // `doc:patch null` threw a TypeError inside the listener; the process only
+    // survived because main.ts installs a blanket uncaughtException handler.
+    const client = await connect()
+    try {
+      await join(client, 'patch-room', { clientId: 'p', name: 'P', color: '#333' })
+
+      client.emit('doc:patch', null as never)
+      client.emit('doc:patch', { op: 'replace' } as never)
+      client.emit('doc:patch', { op: 'remove', baseVersion: 0, content: 'x', clientId: 'p' } as never)
+
+      await new Promise((resolve) => setTimeout(resolve, 150))
+
+      // Still connected, room intact, document untouched.
+      expect(client.connected).toBe(true)
+      expect(srv.store.get('patch-room')?.doc).toMatchObject({ version: 0 })
+
+      // And a well-formed patch still works afterwards.
+      const ack = waitFor<{ version: number }>(client, 'doc:ack')
+      client.emit('doc:patch', { op: 'replace', baseVersion: 0, content: 'ok', clientId: 'p' })
+      await expect(ack).resolves.toEqual({ version: 1, clientId: 'p' })
+    } finally {
+      client.disconnect()
+    }
+  })
+})

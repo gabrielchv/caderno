@@ -1,4 +1,4 @@
-import { applyPatch } from '@caderno/shared'
+import { applyPatch, type DocPatch } from '@caderno/shared'
 import { logger } from './logger'
 import { tracer } from './tracing'
 import { metrics } from './health'
@@ -15,12 +15,47 @@ import type { IoClient, IoServer } from './presence'
  * `_io` is unused by design (broadcasts go through `socket.to(roomId)`); the
  * underscore documents that while keeping the register* signatures uniform.
  */
+// A patch carries the whole document, so its size is the document's size. The
+// engine.io frame default is 1 MB and every accepted patch is rebroadcast to
+// every member, so the cap is enforced here rather than left to the transport.
+const MAX_PATCH_CHARS = 200_000
+
+/**
+ * Validate a raw `doc:patch` payload.
+ *
+ * Socket payloads are untyped at runtime. `doc:patch null` used to reach
+ * `patch.clientId` and throw a TypeError inside the listener; the process only
+ * survived because `main.ts` installs a blanket `uncaughtException` handler.
+ */
+function readPatch(raw: unknown): DocPatch | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const candidate = raw as Record<string, unknown>
+
+  const { op, baseVersion, content, clientId } = candidate
+  // v1 has exactly one operation; anything else is not a patch this server knows.
+  if (op !== 'replace') return null
+  if (typeof baseVersion !== 'number' || !Number.isInteger(baseVersion) || baseVersion < 0) {
+    return null
+  }
+  if (typeof content !== 'string' || content.length > MAX_PATCH_CHARS) return null
+  if (typeof clientId !== 'string' || clientId === '') return null
+
+  return { op, baseVersion, content, clientId }
+}
+
 export function registerSync(_io: IoServer, socket: IoClient, store: RoomStore): void {
-  socket.on('doc:patch', (patch) => {
+  socket.on('doc:patch', (rawPatch) => {
     const { roomId, user } = socket.data
     if (!roomId || !user) return
     const room = store.get(roomId)
     if (!room) return
+
+    const patch = readPatch(rawPatch)
+    if (!patch) {
+      metrics.patchesRejected.inc()
+      logger.warn({ roomId }, 'doc:patch rejected: malformed payload')
+      return
+    }
 
     const span = tracer.startSpan('doc.patch', {
       attributes: {
