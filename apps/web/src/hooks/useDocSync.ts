@@ -49,6 +49,10 @@ export function useDocSync(roomId: string): DocSync {
   const [doc, setDoc] = useState<Doc>(() => initialDoc())
   const [status, setStatus] = useState<SyncStatus>('connecting')
   const [connected, setConnected] = useState(false)
+  // This connection's id. The browser identity is shared by every tab, so it
+  // cannot distinguish one tab's echo from another's edit; the socket id can.
+  const [selfId, setSelfId] = useState<string | null>(null)
+  const selfIdRef = useRef<string | null>(null)
   const [presence, setPresence] = useState<PresenceState>(EMPTY_PRESENCE)
 
   useEffect(() => {
@@ -59,6 +63,8 @@ export function useDocSync(roomId: string): DocSync {
     socket.on('connect', () => {
       setConnected(true)
       setStatus('syncing')
+      selfIdRef.current = socket.id ?? null
+      setSelfId(selfIdRef.current)
       socket.emit('room:join', roomId, {
         clientId: identity.clientId,
         name: identity.name,
@@ -95,7 +101,7 @@ export function useDocSync(roomId: string): DocSync {
     })
 
     socket.on('doc:change', (patch, version) => {
-      if (patch.clientId === identity.clientId) return
+      if (patch.clientId === selfIdRef.current) return
       versionRef.current = version
       setDoc({ version, content: patch.content })
       setStatus('synced')
@@ -148,7 +154,7 @@ export function useDocSync(roomId: string): DocSync {
       op: 'replace',
       baseVersion: versionRef.current,
       content: next,
-      clientId: identity.clientId,
+      clientId: selfIdRef.current ?? identity.clientId,
     })
     setStatus('syncing')
   }
@@ -173,7 +179,7 @@ export function useDocSync(roomId: string): DocSync {
     status,
     connected,
     presence,
-    myId: identity.clientId,
+    myId: selfId ?? identity.clientId,
     handleTextChange,
     reportCursor,
     reportTyping,
