@@ -80,11 +80,12 @@ function leaveCurrentRoom(io: IoServer, socket: IoClient, store: RoomStore): voi
   socket.data.user = undefined
   if (!room) return
 
-  store.leave(room, user.clientId)
+  // The roster is keyed by the socket, so leave by the socket.
+  store.leave(room, socket.id)
   metrics.rooms.set(store.size())
   socket.leave(roomId)
   io.to(roomId).emit('presence:update', roster(room))
-  logger.info({ roomId, clientId: user.clientId, name: user.name }, 'client left room')
+  logger.info({ roomId, clientId: socket.id, name: user.name }, 'client left room')
 }
 
 /**
@@ -97,7 +98,14 @@ export function registerPresence(io: IoServer, socket: IoClient, store: RoomStor
     const roomId = rawRoomId.trim().slice(0, MAX_ROOM_ID_LENGTH)
     if (roomId === '') return
 
-    const self = readPresenceUser(rawUser)
+    const claimed = readPresenceUser(rawUser)
+    // The roster entry is keyed by the socket, and reports the socket id as its
+    // `clientId`. The id a client sends is its *browser* identity, deliberately
+    // shared across tabs (it lives in localStorage), so trusting it as the room
+    // key collapsed two tabs of one browser into a single member — they could not
+    // see each other's edits — and let a second connection claiming the same id
+    // evict the first. A socket id is unique per connection by construction.
+    const self = claimed && { ...claimed, clientId: socket.id }
     if (!self) {
       logger.warn({ roomId }, 'room:join rejected: malformed presence identity')
       return
@@ -114,7 +122,7 @@ export function registerPresence(io: IoServer, socket: IoClient, store: RoomStor
     const room = store.getOrCreate(roomId)
     socket.data.roomId = roomId
     socket.data.user = self
-    room.users.set(self.clientId, self)
+    room.users.set(socket.id, self)
     void socket.join(roomId)
     metrics.rooms.set(store.size())
 
@@ -134,7 +142,7 @@ export function registerPresence(io: IoServer, socket: IoClient, store: RoomStor
     // The roster ships this value to `Room.tsx`, which treats it as a number.
     if (typeof offset !== 'number' || !Number.isFinite(offset)) return
     const room = store.get(roomId)
-    const self = room?.users.get(user.clientId)
+    const self = room?.users.get(socket.id)
     if (!room || !self) return
     self.cursor = offset
     socket.to(roomId).emit('presence:cursor', self.clientId, offset)
@@ -145,7 +153,7 @@ export function registerPresence(io: IoServer, socket: IoClient, store: RoomStor
     if (!roomId || !user) return
     if (typeof typing !== 'boolean') return
     const room = store.get(roomId)
-    const self = room?.users.get(user.clientId)
+    const self = room?.users.get(socket.id)
     if (!room || !self) return
     self.typing = typing
     socket.to(roomId).emit('presence:typing', self.clientId, typing)

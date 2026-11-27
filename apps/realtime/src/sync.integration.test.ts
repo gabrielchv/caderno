@@ -152,7 +152,13 @@ describe('document sync over the wire', () => {
       // A cursor move reaches the other member without touching versions.
       const aliceCursor = waitForPresenceCursor(alice)
       bob.emit('presence:cursor', 7)
-      await expect(aliceCursor).resolves.toEqual({ clientId: 'bob', offset: 7 })
+      // A cursor event identifies the sender by its socket, not by the browser
+      // id it supplied: two tabs of one browser share that id and would
+      // otherwise be indistinguishable here.
+      const cursor = await aliceCursor
+      expect(cursor.offset).toBe(7)
+      expect(cursor.clientId).toBeTruthy()
+      expect(cursor.clientId).not.toBe('bob')
     } finally {
       alice.disconnect()
       bob.disconnect()
@@ -249,5 +255,46 @@ describe('presence lifecycle', () => {
     } finally {
       client.disconnect()
     }
+  })
+})
+
+
+describe('two tabs of one browser', () => {
+  it('are two distinct members, not one', async () => {
+    // A browser keeps its identity in localStorage, so every tab sends the same
+    // `clientId`. The roster used to be keyed by that value, so a second tab
+    // replaced the first: the room showed one avatar and the tabs could not see
+    // each other's cursor or typing state.
+    const claimed = { clientId: 'same-browser', name: 'Ari', color: '#e11d48' }
+    const tabA = await connect()
+    const tabB = await connect()
+    try {
+      await join(tabA, 'two-tabs', claimed)
+      await join(tabB, 'two-tabs', claimed)
+
+      const room = srv.store.get('two-tabs')
+      expect(room?.users.size).toBe(2)
+    } finally {
+      tabA.disconnect()
+      tabB.disconnect()
+    }
+  })
+
+  it('closing one tab does not remove the other', async () => {
+    // The eviction half of the same bug: with one roster key, the second tab's
+    // disconnect deleted the entry the first tab was still using, and the room
+    // was dropped while a live socket was still in it.
+    const claimed = { clientId: 'same-browser', name: 'Ari', color: '#e11d48' }
+    const tabA = await connect()
+    const tabB = await connect()
+
+    await join(tabA, 'evict-room', claimed)
+    await join(tabB, 'evict-room', claimed)
+
+    tabB.disconnect()
+    await new Promise((resolve) => setTimeout(resolve, 150))
+
+    expect(srv.store.get('evict-room')?.users.size).toBe(1)
+    tabA.disconnect()
   })
 })
